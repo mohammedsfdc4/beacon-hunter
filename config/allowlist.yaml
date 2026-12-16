@@ -1,0 +1,14 @@
+# Documented false-positive suppression rules for beacon-hunter.
+# Every entry requires a reason so analysts/reviewers know why noise was tuned out.
+
+ignore_ephemeral_dst_ports_above: 32768
+
+allowed_sni_suffixes:
+  - suffix: "nordvpn.com"
+    reason: "Known VPN client control/API periodic health check"
+  - suffix: "tiktokv.us"
+    reason: "Known social media app telemetry/metrics endpoint"
+
+allowed_cidrs:
+  - cidr: "10.0.0.0/8"
+    reason: "Private RFC1918 LAN traffic (local media/cast/router chatter) - separate from external C2 hunt"

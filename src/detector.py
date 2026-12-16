@@ -1,10 +1,33 @@
 #!/usr/bin/env python3
 """Statistical C2 beacon and DNS tunneling detection engine."""
 
+import ipaddress
 import math
 from collections import Counter
+from pathlib import Path
 import numpy as np
 import pandas as pd
+import yaml
+
+
+def load_allowlist(path: Path | None) -> dict:
+    if not path or not path.exists():
+        return {
+            "ignore_ephemeral_dst_ports_above": 0,
+            "allowed_sni_suffixes": [],
+            "allowed_cidrs": [],
+        }
+    with path.open("r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    return data
+
+
+def _in_allowed_cidr(ip_str: str, networks: list[ipaddress._BaseNetwork]) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str)
+        return any(addr in net for net in networks)
+    except ValueError:
+        return False
 
 
 def shannon_entropy(label: str) -> float:
@@ -15,7 +38,9 @@ def shannon_entropy(label: str) -> float:
     return -sum((c / length) * math.log2(c / length) for c in counts.values())
 
 
-def coalesce_sessions(timestamps: np.ndarray, lengths: np.ndarray, gap_sec: float = 1.5) -> tuple[np.ndarray, np.ndarray]:
+def coalesce_sessions(
+    timestamps: np.ndarray, lengths: np.ndarray, gap_sec: float = 1.5
+) -> tuple[np.ndarray, np.ndarray]:
     """Collapse multi-packet TLS/HTTP bursts into logical check-in events."""
     order = np.argsort(timestamps)
     ts_sorted = timestamps[order]
@@ -34,20 +59,48 @@ def coalesce_sessions(timestamps: np.ndarray, lengths: np.ndarray, gap_sec: floa
     return np.array(session_starts), np.array(session_bytes)
 
 
-def score_beacons(flows_df: pd.DataFrame, min_sessions: int = 5) -> pd.DataFrame:
+def score_beacons(
+    flows_df: pd.DataFrame,
+    min_sessions: int = 5,
+    allowlist: dict | None = None,
+    apply_allowlist: bool = True,
+) -> pd.DataFrame:
     if flows_df.empty:
         return pd.DataFrame()
 
-    # Filter multicast, broadcast, and DNS port 53 (analyzed separately)
+    allow = allowlist or load_allowlist(None)
+    ephemeral_min = int(allow.get("ignore_ephemeral_dst_ports_above", 0) or 0) if apply_allowlist else 0
+    sni_suffixes = (
+        [entry["suffix"].lower() for entry in allow.get("allowed_sni_suffixes", []) if entry.get("suffix")]
+        if apply_allowlist
+        else []
+    )
+    networks = []
+    if apply_allowlist:
+        for entry in allow.get("allowed_cidrs", []):
+            cidr = entry.get("cidr")
+            if cidr:
+                try:
+                    networks.append(ipaddress.ip_network(cidr, strict=False))
+                except ValueError:
+                    continue
+
     mask = (
         ~flows_df["ip.dst"].str.startswith(("224.", "239.", "255."))
         & (flows_df["dst_port"] != 53)
         & (flows_df["dst_port"] != 5353)
     )
+    if ephemeral_min > 0:
+        mask &= flows_df["dst_port"] < ephemeral_min
+
     df = flows_df[mask].copy()
 
     records = []
     for (src, dst, dport, proto), grp in df.groupby(["ip.src", "ip.dst", "dst_port", "proto"]):
+        if apply_allowlist and networks:
+            if _in_allowed_cidr(src, networks) and _in_allowed_cidr(dst, networks):
+                continue
+
         if len(grp) < min_sessions:
             continue
 
@@ -74,9 +127,12 @@ def score_beacons(flows_df: pd.DataFrame, min_sessions: int = 5) -> pd.DataFrame
 
         beacon_score = round((0.65 * iat_score) + (0.35 * size_score), 3)
 
-        # Pull TLS SNI or HTTP Host metadata if present
-        snis = [s for s in grp["tls.handshake.extensions_server_name"].unique() if s]
-        hosts = [h for h in grp["http.host"].unique() if h]
+        snis = [s.lower() for s in grp["tls.handshake.extensions_server_name"].unique() if s]
+        hosts = [h.lower() for h in grp["http.host"].unique() if h]
+
+        if apply_allowlist and sni_suffixes and any(s.endswith(suf) for s in snis for suf in sni_suffixes):
+            continue
+
         meta = f"SNI={snis[0]}" if snis else (f"HTTP={hosts[0]}" if hosts else "raw/encrypted")
 
         records.append({
